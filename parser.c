@@ -2917,6 +2917,98 @@ static int areBlanks(xmlParserCtxtPtr ctxt, const xmlChar *str, int len,
     return(1);
 }
 
+/**
+ * Check whether a string is made of blank chars only.
+ *
+ * @param str  a xmlChar *
+ * @param len  the size of `str`
+ * @returns 1 if all chars are blanks, 0 otherwise.
+ */
+static int
+xmlStringIsBlank(const xmlChar *str, int len) {
+    int i;
+
+    for (i = 0; i < len; i++)
+        if (!(IS_BLANK_CH(str[i]))) return(0);
+    return(1);
+}
+
+/**
+ * Append data to the buffer of blank characters pending a decision
+ * in push mode.
+ *
+ * @param ctxt  an XML parser context
+ * @param buf  the characters to append
+ * @param size  number of bytes
+ * @returns 0 on success, -1 on allocation failure.
+ */
+static int
+xmlAppendPendingBlanks(xmlParserCtxtPtr ctxt, const xmlChar *buf, int size) {
+    int needed;
+
+    if (size <= 0)
+        return(0);
+    needed = ctxt->pendingBlanksLen + size;
+    if (needed > ctxt->pendingBlanksSize) {
+        int newSize = ctxt->pendingBlanksSize ? ctxt->pendingBlanksSize : 256;
+        xmlChar *newBuf;
+
+        while (newSize < needed) {
+            if (newSize > XML_MAX_ITEMS / 2) {
+                newSize = needed;
+                break;
+            }
+            newSize *= 2;
+        }
+        newBuf = (xmlChar *) xmlRealloc(ctxt->pendingBlanks, newSize);
+        if (newBuf == NULL) {
+            xmlCtxtErrMemory(ctxt);
+            return(-1);
+        }
+        ctxt->pendingBlanks = newBuf;
+        ctxt->pendingBlanksSize = newSize;
+    }
+    memcpy(ctxt->pendingBlanks + ctxt->pendingBlanksLen, buf, size);
+    ctxt->pendingBlanksLen += size;
+    return(0);
+}
+
+/**
+ * Emit the buffered blank characters and reset the buffer.
+ *
+ * When forceKeep is zero, areBlanks decides whether the blanks are
+ * ignorable. This must only be called when the text node is complete,
+ * so that the look-ahead used by areBlanks is reliable. When forceKeep
+ * is non-zero, the blanks are known to be part of a non-blank text
+ * node and are reported as regular characters.
+ *
+ * @param ctxt  an XML parser context
+ * @param forceKeep  don't check areBlanks, always report as characters
+ */
+static void
+xmlFlushPendingBlanks(xmlParserCtxtPtr ctxt, int forceKeep) {
+    const xmlChar *buf = ctxt->pendingBlanks;
+    int size = ctxt->pendingBlanksLen;
+
+    if (size <= 0)
+        return;
+    ctxt->pendingBlanksLen = 0;
+
+    if ((ctxt->sax == NULL) || (ctxt->disableSAX))
+        return;
+
+    if ((forceKeep == 0) && (areBlanks(ctxt, buf, size, 1))) {
+        if ((ctxt->sax->ignorableWhitespace != NULL) &&
+            (ctxt->keepBlanks))
+            ctxt->sax->ignorableWhitespace(ctxt->userData, buf, size);
+    } else {
+        if (ctxt->sax->characters != NULL)
+            ctxt->sax->characters(ctxt->userData, buf, size);
+        if ((ctxt->space != NULL) && (*ctxt->space == -1))
+            *ctxt->space = -2;
+    }
+}
+
 /************************************************************************
  *									*
  *		Extra stuff for namespace support			*
@@ -4521,7 +4613,7 @@ static const unsigned char test_char_data[256] = {
 
 static void
 xmlCharacters(xmlParserCtxtPtr ctxt, const xmlChar *buf, int size,
-              int isBlank) {
+              int isBlank, int partial) {
     int checkBlanks;
 
     if ((ctxt->sax == NULL) || (ctxt->disableSAX))
@@ -4530,11 +4622,37 @@ xmlCharacters(xmlParserCtxtPtr ctxt, const xmlChar *buf, int size,
     checkBlanks = (!ctxt->keepBlanks) ||
                   (ctxt->sax->ignorableWhitespace != ctxt->sax->characters);
 
-    /*
-     * Calling areBlanks with only parts of a text node
-     * is fundamentally broken, making the NOBLANKS option
-     * essentially unusable.
-     */
+    if (checkBlanks) {
+        /*
+         * When push parsing, a text node can be reported in several
+         * chunks and the look-ahead needed by areBlanks may not be
+         * available yet. Buffer blank-only chunks and decide once the
+         * text node is complete (see xmlFlushPendingBlanks), so that
+         * the result doesn't depend on chunk boundaries.
+         */
+        if (ctxt->pendingBlanksLen > 0) {
+            if ((isBlank == 0) && (xmlStringIsBlank(buf, size) == 0)) {
+                /*
+                 * The text node contains non-blank characters, so the
+                 * buffered blanks must be kept.
+                 */
+                xmlFlushPendingBlanks(ctxt, 1);
+            } else {
+                if (xmlAppendPendingBlanks(ctxt, buf, size) < 0)
+                    return;
+                if (partial)
+                    return;
+                xmlFlushPendingBlanks(ctxt, 0);
+                return;
+            }
+        } else if ((partial) &&
+                   ((isBlank) || (xmlStringIsBlank(buf, size)))) {
+            if (xmlAppendPendingBlanks(ctxt, buf, size) < 0)
+                return;
+            return;
+        }
+    }
+
     if ((checkBlanks) &&
         (areBlanks(ctxt, buf, size, isBlank))) {
         if ((ctxt->sax->ignorableWhitespace != NULL) &&
@@ -4599,7 +4717,7 @@ get_more_space:
                     nbchar = XML_MAX_ITEMS;
                 ctxt->input->cur += nbchar;
 
-                xmlCharacters(ctxt, tmp, nbchar, 1);
+                xmlCharacters(ctxt, tmp, nbchar, 1, partial);
             }
             return;
         }
@@ -4648,7 +4766,7 @@ invoke_callback:
                 nbchar = XML_MAX_ITEMS;
             ctxt->input->cur += nbchar;
 
-            xmlCharacters(ctxt, tmp, nbchar, 0);
+            xmlCharacters(ctxt, tmp, nbchar, 0, partial);
 
             line = ctxt->input->line;
             col = ctxt->input->col;
@@ -4722,7 +4840,7 @@ xmlParseCharDataComplex(xmlParserCtxtPtr ctxt, int partial) {
 	if (nbchar >= XML_PARSER_BIG_BUFFER_SIZE) {
 	    buf[nbchar] = 0;
 
-            xmlCharacters(ctxt, buf, nbchar, 0);
+            xmlCharacters(ctxt, buf, nbchar, 0, partial);
 	    nbchar = 0;
             SHRINK;
 	}
@@ -4731,7 +4849,7 @@ xmlParseCharDataComplex(xmlParserCtxtPtr ctxt, int partial) {
     if (nbchar != 0) {
         buf[nbchar] = 0;
 
-        xmlCharacters(ctxt, buf, nbchar, 0);
+        xmlCharacters(ctxt, buf, nbchar, 0, partial);
     }
     /*
      * cur == 0 can mean
@@ -11043,6 +11161,12 @@ xmlParseTryOrFinish(xmlParserCtxtPtr ctxt, int terminate) {
 		if (cur == '<') {
                     if ((!terminate) && (avail < 2))
                         goto done;
+                    /*
+                     * The text node is complete: decide whether buffered
+                     * blank text is ignorable, with the same look-ahead
+                     * as in one-shot parsing.
+                     */
+                    xmlFlushPendingBlanks(ctxt, 0);
 		    next = ctxt->input->cur[1];
 
                     if (next == '/') {
@@ -11092,6 +11216,12 @@ xmlParseTryOrFinish(xmlParserCtxtPtr ctxt, int terminate) {
                         }
                     }
 		} else if (cur == '&') {
+                    /*
+                     * Blank text before an entity reference is never
+                     * ignorable; flush it before the reference is
+                     * expanded to keep the document order.
+                     */
+                    xmlFlushPendingBlanks(ctxt, 0);
 		    if ((!terminate) && (!xmlParseLookupChar(ctxt, ';')))
 			goto done;
 		    xmlParseReference(ctxt);
@@ -11311,6 +11441,13 @@ xmlParseChunk(xmlParserCtxt *ctxt, const char *chunk, int size,
 
     xmlParseTryOrFinish(ctxt, terminate);
 
+    if (terminate) {
+        /*
+         * Report any pending blank text before finishing the document.
+         */
+        xmlFlushPendingBlanks(ctxt, 0);
+    }
+
     curBase = ctxt->input->cur - ctxt->input->base;
     maxLength = (ctxt->options & XML_PARSE_HUGE) ?
                 XML_MAX_HUGE_LENGTH :
@@ -11376,8 +11513,7 @@ xmlParseChunk(xmlParserCtxt *ctxt, const char *chunk, int size,
  *
  * Passing an initial chunk is useless and deprecated.
  *
- * The push parser doesn't support recovery mode or the
- * XML_PARSE_NOBLANKS option.
+ * The push parser doesn't support recovery mode.
  *
  * `filename` is used as base URI to fetch external entities and for
  * error reports.
@@ -13101,6 +13237,7 @@ xmlCtxtReset(xmlParserCtxt *ctxt)
     ctxt->record_info = 0;
     ctxt->checkIndex = 0;
     ctxt->endCheckState = 0;
+    ctxt->pendingBlanksLen = 0;
     ctxt->inSubset = 0;
     ctxt->errNo = XML_ERR_OK;
     ctxt->depth = 0;

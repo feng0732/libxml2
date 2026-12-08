@@ -641,6 +641,11 @@ struct _xmlParserCtxt {
 
     xmlCharEncConvImpl convImpl XML_DEPRECATED_MEMBER;
     void *convCtxt XML_DEPRECATED_MEMBER;
+
+    /* blank text pending a decision in push mode, see xmlCharacters */
+    xmlChar *pendingBlanks XML_DEPRECATED_MEMBER;
+    int pendingBlanksLen XML_DEPRECATED_MEMBER;
+    int pendingBlanksSize XML_DEPRECATED_MEMBER;
 };
 
 /**

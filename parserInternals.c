@@ -2976,6 +2976,7 @@ xmlFreeParserCtxt(xmlParserCtxt *ctxt)
     if (ctxt->nsdb != NULL) xmlParserNsFree(ctxt->nsdb);
     if (ctxt->attrHash != NULL) xmlFree(ctxt->attrHash);
     if (ctxt->pushTab != NULL) xmlFree(ctxt->pushTab);
+    if (ctxt->pendingBlanks != NULL) xmlFree(ctxt->pendingBlanks);
     if (ctxt->attallocs != NULL) xmlFree(ctxt->attallocs);
     if (ctxt->attsDefault != NULL)
         xmlHashFree(ctxt->attsDefault, xmlHashDefaultDeallocator);

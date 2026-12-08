@@ -479,6 +479,133 @@ testNoBlanks(void) {
     return err;
 }
 
+#if defined(LIBXML_PUSH_ENABLED) && defined(LIBXML_OUTPUT_ENABLED)
+static int
+testPushNoBlanksDoc(const xmlChar *xml, const xmlChar *expect) {
+    static const int chunkSizes[] = { 1, 3, 7, 299, 300, 301, 1000 };
+    xmlParserCtxtPtr ctxt;
+    xmlDocPtr doc;
+    xmlChar *out;
+    int size, err = 0;
+    int pos;
+    unsigned i;
+
+    for (i = 0; i < sizeof(chunkSizes) / sizeof(chunkSizes[0]); i++) {
+        int chunkSize = chunkSizes[i];
+
+        ctxt = xmlCreatePushParserCtxt(NULL, NULL, NULL, 0, NULL);
+        xmlCtxtUseOptions(ctxt, XML_PARSE_NOBLANKS);
+
+        pos = 0;
+        while (pos < xmlStrlen(xml)) {
+            int chunk = xmlStrlen(xml) - pos;
+
+            if (chunk > chunkSize)
+                chunk = chunkSize;
+            xmlParseChunk(ctxt, (char *) xml + pos, chunk, 0);
+            pos += chunk;
+        }
+        xmlParseChunk(ctxt, NULL, 0, 1);
+
+        doc = ctxt->myDoc;
+        ctxt->myDoc = NULL;
+        xmlFreeParserCtxt(ctxt);
+
+        out = NULL;
+        if (doc != NULL)
+            xmlDocDumpMemory(doc, &out, &size);
+        xmlFreeDoc(doc);
+
+        if ((out == NULL) || (!xmlStrEqual(out, expect))) {
+            fprintf(stderr,
+                    "push parsing with XML_PARSE_NOBLANKS failed "
+                    "(chunk size %d)\n", chunkSize);
+            err = 1;
+        }
+        xmlFree(out);
+    }
+
+    return err;
+}
+
+static int
+testPushNoBlanks(void) {
+    /*
+     * Check that push parsing with XML_PARSE_NOBLANKS produces the
+     * same trees as one-shot parsing, regardless of chunk boundaries.
+     */
+    static const struct {
+        const char *xml;
+        const char *expect;
+    } docs[] = {
+        /* blanks before an end tag without children must be kept */
+        { "<a>   </a>",
+          "<?xml version=\"1.0\"?>\n<a>   </a>\n" },
+        /* blanks between elements are dropped */
+        { "<r>\n  <a>x</a>\n  <b/>\n</r>",
+          "<?xml version=\"1.0\"?>\n<r><a>x</a><b/></r>\n" },
+        /* blanks before an end tag with children are dropped */
+        { "<a><b/>   </a>",
+          "<?xml version=\"1.0\"?>\n<a><b/></a>\n" },
+        /* mixed content must be kept */
+        { "<a>   x   </a>",
+          "<?xml version=\"1.0\"?>\n<a>   x   </a>\n" },
+        /* blanks before an entity reference must be kept */
+        { "<a>   &amp;x</a>",
+          "<?xml version=\"1.0\"?>\n<a>   &amp;x</a>\n" },
+        /* blanks around a comment */
+        { "<a>  <!--c-->  </a>",
+          "<?xml version=\"1.0\"?>\n<a><!--c--></a>\n" },
+        /* blanks around a CDATA section */
+        { "<a>  <![CDATA[cd]]>  </a>",
+          "<?xml version=\"1.0\"?>\n<a><![CDATA[cd]]></a>\n" },
+        /* xml:space="preserve" must be honored */
+        { "<a xml:space=\"preserve\">   </a>",
+          "<?xml version=\"1.0\"?>\n<a xml:space=\"preserve\">   </a>\n" },
+        /* element-only content from the internal subset */
+        { "<!DOCTYPE r [<!ELEMENT r (a)><!ELEMENT a EMPTY>]>\n"
+          "<r>\n  <a/>\n</r>",
+          "<?xml version=\"1.0\"?>\n"
+          "<!DOCTYPE r [\n<!ELEMENT r (a)>\n<!ELEMENT a EMPTY>\n]>\n"
+          "<r><a/></r>\n" },
+        /* blank run longer than the parser's lookahead buffer */
+        { "<r><a>x</a>                                                                                "
+          "                                                                                "
+          "                                                                                "
+          "                       <b>y</b></r>",
+          "<?xml version=\"1.0\"?>\n<r><a>x</a><b>y</b></r>\n" },
+    };
+    int err = 0;
+    unsigned i;
+
+    for (i = 0; i < sizeof(docs) / sizeof(docs[0]); i++) {
+        xmlDocPtr doc;
+        xmlChar *expect;
+        int size;
+
+        /* Serialize the one-shot result to derive expectations dynamically
+         * would defeat the purpose, so compare against fixed strings. */
+        doc = xmlReadDoc(BAD_CAST docs[i].xml, NULL, NULL,
+                         XML_PARSE_NOBLANKS);
+        expect = NULL;
+        if (doc != NULL)
+            xmlDocDumpMemory(doc, &expect, &size);
+        xmlFreeDoc(doc);
+
+        if ((expect == NULL) ||
+            (!xmlStrEqual(expect, BAD_CAST docs[i].expect))) {
+            fprintf(stderr, "unexpected one-shot NOBLANKS result\n");
+            err = 1;
+        } else {
+            err |= testPushNoBlanksDoc(BAD_CAST docs[i].xml, expect);
+        }
+        xmlFree(expect);
+    }
+
+    return err;
+}
+#endif
+
 static int
 testSaveNullEncDoc(const char *xml, const char *expect) {
     xmlDocPtr doc;
@@ -1821,6 +1948,9 @@ main(void) {
     err |= testHugePush();
     err |= testHugeEncodedChunk();
     err |= testPushCDataEnd();
+#endif
+#if defined(LIBXML_PUSH_ENABLED) && defined(LIBXML_OUTPUT_ENABLED)
+    err |= testPushNoBlanks();
 #endif
 #ifdef LIBXML_HTML_ENABLED
     err |= testHtmlIds();
