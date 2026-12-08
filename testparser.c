@@ -342,6 +342,181 @@ testHugeEncodedChunk(void) {
 
     return err;
 }
+
+/*
+ * Compare pull parsing and push parsing of the same byte sequence, making
+ * sure that well-formedness, the first error position and the resulting
+ * tree don't depend on how the input is split into chunks.
+ */
+
+typedef struct {
+    int wellFormed;
+    int errCode;
+    int errLine;
+} pushCmpResult;
+
+static void
+pushCmpErrorFunc(void *ctx, const xmlError *error) {
+    pushCmpResult *res = ctx;
+
+    if ((res->errCode == 0) && (error->level >= XML_ERR_ERROR)) {
+        res->errCode = error->code;
+        res->errLine = error->line;
+    }
+}
+
+static void
+pushCmpPull(const char *doc, int size, pushCmpResult *res,
+            xmlDocPtr *docOut) {
+    xmlParserCtxtPtr ctxt;
+
+    memset(res, 0, sizeof(*res));
+    *docOut = NULL;
+    ctxt = xmlNewParserCtxt();
+    if (ctxt == NULL)
+        return;
+    xmlCtxtSetErrorHandler(ctxt, pushCmpErrorFunc, res);
+    *docOut = xmlCtxtReadMemory(ctxt, doc, size, NULL, NULL,
+                                XML_PARSE_NONET);
+    res->wellFormed = ctxt->wellFormed;
+    xmlFreeParserCtxt(ctxt);
+}
+
+static void
+pushCmpPush(const char *doc, int size, int chunkSize, pushCmpResult *res,
+            xmlDocPtr *docOut) {
+    xmlParserCtxtPtr ctxt;
+    int cur;
+
+    memset(res, 0, sizeof(*res));
+    *docOut = NULL;
+    ctxt = xmlCreatePushParserCtxt(NULL, NULL, NULL, 0, NULL);
+    if (ctxt == NULL)
+        return;
+    xmlCtxtSetErrorHandler(ctxt, pushCmpErrorFunc, res);
+    xmlCtxtUseOptions(ctxt, XML_PARSE_NONET);
+    cur = 0;
+    while (cur < size) {
+        int len = chunkSize;
+        if (len > size - cur)
+            len = size - cur;
+        xmlParseChunk(ctxt, doc + cur, len, cur + len >= size);
+        cur += len;
+    }
+    if (size == 0)
+        xmlParseChunk(ctxt, NULL, 0, 1);
+    res->wellFormed = ctxt->wellFormed;
+    *docOut = ctxt->myDoc;
+    ctxt->myDoc = NULL;
+    xmlFreeParserCtxt(ctxt);
+}
+
+static int
+pushCmpCheck(const char *name, const char *doc, int size) {
+    xmlDocPtr pullDoc = NULL;
+    xmlDocPtr pushDoc = NULL;
+    pushCmpResult pullRes, pushRes;
+    int chunkSize;
+    int err = 0;
+
+    pushCmpPull(doc, size, &pullRes, &pullDoc);
+    for (chunkSize = 1; chunkSize <= size; chunkSize++) {
+        pushCmpPush(doc, size, chunkSize, &pushRes, &pushDoc);
+        if ((pushRes.wellFormed != pullRes.wellFormed) ||
+            (pushRes.errCode != pullRes.errCode) ||
+            (pushRes.errLine != pullRes.errLine)) {
+            fprintf(stderr,
+                    "%s: chunk size %d: pull (wf=%d, code=%d, line=%d), "
+                    "push (wf=%d, code=%d, line=%d)\n",
+                    name, chunkSize, pullRes.wellFormed, pullRes.errCode,
+                    pullRes.errLine, pushRes.wellFormed, pushRes.errCode,
+                    pushRes.errLine);
+            err = 1;
+        } else if (pullRes.wellFormed) {
+            xmlChar *pullStr = NULL;
+            xmlChar *pushStr = NULL;
+            int pullLen = 0, pushLen = 0;
+
+            if (pullDoc != NULL)
+                xmlDocDumpMemory(pullDoc, &pullStr, &pullLen);
+            if (pushDoc != NULL)
+                xmlDocDumpMemory(pushDoc, &pushStr, &pushLen);
+
+            if (((pullStr == NULL) != (pushStr == NULL)) ||
+                ((pullStr != NULL) &&
+                 ((pullLen != pushLen) ||
+                  (memcmp(pullStr, pushStr, pullLen) != 0)))) {
+                fprintf(stderr, "%s: chunk size %d: tree mismatch\n",
+                        name, chunkSize);
+                err = 1;
+            }
+
+            xmlFree(pullStr);
+            xmlFree(pushStr);
+        }
+        xmlFreeDoc(pushDoc);
+        pushDoc = NULL;
+        if (err)
+            break;
+    }
+    xmlFreeDoc(pullDoc);
+
+    return err;
+}
+
+static int
+testPushChunkConsistency(void) {
+    /*
+     * Documents consist of a prefix, an optional run of 'a' padding
+     * and a suffix. The padding is longer than
+     * XML_PARSER_BIG_BUFFER_SIZE (300) to exercise buffered character
+     * data handling, and longer than MINLEN (4000 bytes) so that a
+     * document pushed in a single chunk requires the whole buffer to
+     * be converted.
+     */
+    static const struct {
+        const char *prefix;
+        const char *suffix;
+    } docs[] = {
+        /* Encoding declaration and a large first chunk */
+        { "<?xml version='1.0' encoding='ISO-8859-1'?><doc>", "</doc>" },
+        /* "]]>" split across chunks */
+        { "<doc>", "]]></doc>" },
+        /* "]]>" split across chunks, slow path */
+        { "<doc>\xC3\xA4", "]]></doc>" },
+        /* Adjacent character data, CDATA sections and references */
+        { "<doc>abc<![CDATA[def]]>ghi&amp;jkl<b/>mno&#65;pqr</doc>",
+          "" },
+        /* Trailing content after a non-fatal error */
+        { "<p:a/>&lt; <doc>&#x100;", "" },
+        /* Adjacent CDATA sections and references */
+        { "<doc>a<![CDATA[]]>b<![CDATA[]]>&amp;c</doc>", "" },
+    };
+    char doc[16384];
+    int i;
+    int err = 0;
+
+    for (i = 0; i < (int) (sizeof(docs) / sizeof(docs[0])); i++) {
+        char name[64];
+        size_t len, suffixLen;
+
+        len = strlen(docs[i].prefix);
+        memcpy(doc, docs[i].prefix, len);
+        suffixLen = strlen(docs[i].suffix);
+        if (suffixLen > 0) {
+            while (len < 8192)
+                doc[len++] = 'a';
+        }
+        memcpy(doc + len, docs[i].suffix, suffixLen);
+        len += suffixLen;
+        doc[len] = 0;
+
+        snprintf(name, sizeof(name), "push chunk consistency %d", i);
+        err |= pushCmpCheck(name, doc, (int) len);
+    }
+
+    return err;
+}
 #endif
 
 #ifdef LIBXML_HTML_ENABLED
@@ -969,6 +1144,7 @@ main(void) {
 #ifdef LIBXML_PUSH_ENABLED
     err |= testHugePush();
     err |= testHugeEncodedChunk();
+    err |= testPushChunkConsistency();
 #endif
 #ifdef LIBXML_HTML_ENABLED
     err |= testHtmlIds();

@@ -4882,6 +4882,7 @@ xmlParseCharDataInternal(xmlParserCtxtPtr ctxt, int partial) {
     int line = ctxt->input->line;
     int col = ctxt->input->col;
     int ccol;
+    int terminate = 0;
 
     GROW;
     /*
@@ -4945,6 +4946,22 @@ get_more:
             goto get_more;
         }
         if (*in == ']') {
+            /*
+             * "]]>" isn't allowed in character data. When push parsing,
+             * don't decide before all three bytes are available and
+             * more data can be requested, otherwise the error depends
+             * on how the input is split into chunks.
+             */
+            size_t avail = ctxt->input->end - in;
+
+            if ((partial) && (avail < 2)) {
+                terminate = 1;
+                goto invoke_callback;
+            }
+            if ((partial) && (in[1] == ']') && (avail < 3)) {
+                terminate = 1;
+                goto invoke_callback;
+            }
             if ((in[1] == ']') && (in[2] == '>')) {
                 xmlFatalErr(ctxt, XML_ERR_MISPLACED_CDATA_END, NULL);
                 ctxt->input->cur = in + 1;
@@ -4954,6 +4971,8 @@ get_more:
             ctxt->input->col++;
             goto get_more;
         }
+
+invoke_callback:
         nbchar = in - ctxt->input->cur;
         if (nbchar > 0) {
             if ((ctxt->sax != NULL) &&
@@ -5003,6 +5022,9 @@ get_more:
         if (*in == '&') {
             return;
         }
+        if (terminate) {
+            return;
+        }
         SHRINK;
         GROW;
         in = ctxt->input->cur;
@@ -5034,9 +5056,20 @@ xmlParseCharDataComplex(xmlParserCtxtPtr ctxt, int partial) {
     while ((cur != '<') && /* checked */
            (cur != '&') &&
 	   (IS_CHAR(cur))) {
-	if ((cur == ']') && (NXT(1) == ']') && (NXT(2) == '>')) {
-	    xmlFatalErr(ctxt, XML_ERR_MISPLACED_CDATA_END, NULL);
-	}
+        if (cur == ']') {
+            /*
+             * As in xmlParseCharDataInternal, don't decide about "]]>"
+             * before all three bytes are available when push parsing.
+             */
+            size_t avail = ctxt->input->end - ctxt->input->cur;
+
+            if (partial && avail < 2)
+                break;
+            if (partial && (NXT(1) == ']') && (avail < 3))
+                break;
+            if ((NXT(1) == ']') && (NXT(2) == '>'))
+                xmlFatalErr(ctxt, XML_ERR_MISPLACED_CDATA_END, NULL);
+        }
 	COPY_BUF(buf, nbchar, cur);
 	/* move current position before possible calling of ctxt->sax->characters */
 	NEXTL(l);
@@ -5097,7 +5130,7 @@ xmlParseCharDataComplex(xmlParserCtxtPtr ctxt, int partial) {
                         "Incomplete UTF-8 sequence starting with %02X\n", CUR);
                 NEXTL(1);
             }
-        } else if ((cur != '<') && (cur != '&')) {
+        } else if ((cur != '<') && (cur != '&') && (cur != ']')) {
             /* Generate the error and skip the offending character */
             xmlFatalErrMsgInt(ctxt, XML_ERR_INVALID_CHAR,
                               "PCDATA invalid Char value %d\n", cur);
@@ -11566,7 +11599,13 @@ xmlParseTryOrFinish(xmlParserCtxtPtr ctxt, int terminate) {
                 }
 
                 if (ctxt->instate == XML_PARSER_EPILOG) {
-                    if (ctxt->errNo == XML_ERR_OK)
+                    /*
+                     * Same check as the pull parser: report trailing
+                     * content unless the document is already known
+                     * not to be well-formed. Don't gate this on errNo,
+                     * which may have been set by a non-fatal error.
+                     */
+                    if (ctxt->wellFormed)
                         xmlFatalErr(ctxt, XML_ERR_DOCUMENT_END, NULL);
 		    ctxt->instate = XML_PARSER_EOF;
                     xmlFinishDocument(ctxt);
