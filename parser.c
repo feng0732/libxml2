@@ -11082,6 +11082,139 @@ xmlCheckCdataPush(const xmlChar *utf, int len, int complete) {
 }
 
 /**
+ * xmlCdataBufferGrow:
+ * @ctxt:  a parser context
+ * @need:  number of extra bytes that must fit in the CDATA buffer
+ *
+ * Grow the push-parser CDATA accumulator so that at least @need more
+ * bytes can be appended.
+ *
+ * Returns 0 on success, -1 on allocation failure.
+ */
+static inline int
+xmlCdataBufferGrow(xmlParserCtxtPtr ctxt, int need) {
+    int size = ctxt->cdataBufferSize;
+    xmlChar *buf;
+
+    if (size - ctxt->cdataLength >= need)
+        return(0);
+
+    if (size == 0)
+        size = XML_PARSER_BUFFER_SIZE;
+    while (size - ctxt->cdataLength < need) {
+        if (size > INT_MAX / 2) {
+            size = INT_MAX;
+            break;
+        }
+        size *= 2;
+    }
+
+    buf = (xmlChar *) xmlRealloc(ctxt->cdataBuffer, size);
+    if (buf == NULL) {
+        xmlErrMemory(ctxt);
+        return(-1);
+    }
+    ctxt->cdataBuffer = buf;
+    ctxt->cdataBufferSize = size;
+    return(0);
+}
+
+/**
+ * xmlCdataBufferAppend:
+ * @ctxt:  a parser context
+ * @chunk:  bytes to append
+ * @len:  number of bytes to append
+ *
+ * Append validated CDATA bytes to the accumulator, enforcing the same
+ * maximum length as the pull parser (xmlParseCDSect).
+ *
+ * Returns 0 on success, -1 on memory or length-limit failure.
+ */
+static inline int
+xmlCdataBufferAppend(xmlParserCtxtPtr ctxt, const xmlChar *chunk, int len) {
+    int maxLength = (ctxt->options & XML_PARSE_HUGE) ?
+                    XML_MAX_HUGE_LENGTH :
+                    XML_MAX_TEXT_LENGTH;
+
+    if (len <= 0)
+        return(0);
+
+    if ((len > maxLength) ||
+        (ctxt->cdataLength > maxLength - len)) {
+        xmlFatalErrMsg(ctxt, XML_ERR_CDATA_NOT_FINISHED,
+                       "CData section too big found\n");
+        return(-1);
+    }
+    if (xmlCdataBufferGrow(ctxt, len + 1) < 0)
+        return(-1);
+
+    memcpy(&ctxt->cdataBuffer[ctxt->cdataLength], chunk, len);
+    ctxt->cdataLength += len;
+    ctxt->cdataBuffer[ctxt->cdataLength] = 0;
+    return(0);
+}
+
+/**
+ * xmlCdataBufferDeliver:
+ * @ctxt:  a parser context
+ *
+ * Pass the accumulated CDATA section to the SAX consumer in a single
+ * callback, matching the pull parser behaviour, then reset the buffer.
+ */
+static void
+xmlCdataBufferDeliver(xmlParserCtxtPtr ctxt) {
+    /* An empty CDATA section must still be reported, and the SAX
+     * contract is a non-NULL pointer (an empty string), so hand back a
+     * static empty string when no buffer was ever allocated. */
+    const xmlChar *data = ctxt->cdataBuffer != NULL ?
+                          ctxt->cdataBuffer : BAD_CAST "";
+
+    if ((ctxt->sax != NULL) && (!ctxt->disableSAX)) {
+        if (ctxt->sax->cdataBlock != NULL)
+            ctxt->sax->cdataBlock(ctxt->userData, data, ctxt->cdataLength);
+        else if (ctxt->sax->characters != NULL)
+            ctxt->sax->characters(ctxt->userData, data, ctxt->cdataLength);
+    }
+    ctxt->cdataLength = 0;
+    if (ctxt->cdataBuffer != NULL)
+        ctxt->cdataBuffer[0] = 0;
+}
+
+/**
+ * xmlCdataBufferFree:
+ * @ctxt:  a parser context
+ *
+ * Release the push-parser CDATA accumulator.
+ */
+static void
+xmlCdataBufferFree(xmlParserCtxtPtr ctxt) {
+    xmlFree(ctxt->cdataBuffer);
+    ctxt->cdataBuffer = NULL;
+    ctxt->cdataLength = 0;
+    ctxt->cdataBufferSize = 0;
+}
+
+/**
+ * xmlCdataSafeBoundary:
+ * @utf:  pointer to the start of the available CDATA bytes
+ * @len:  candidate number of bytes to consume
+ *
+ * Back @len up so that the bytes it covers end on a complete UTF-8
+ * character. Continuation bytes (0x80-0xBF) can never be part of the
+ * "]]>" terminator, so leaving the lead byte of a split multi-byte
+ * sequence in the input buffer is both safe and required: the sequence
+ * must not be validated until its remaining bytes arrive.
+ *
+ * Returns the largest index <= @len at which a UTF-8 character starts.
+ */
+static inline int
+xmlCdataSafeBoundary(const xmlChar *utf, int len) {
+    while (len > 0 && (utf[len] & 0xC0) == 0x80)
+        len--;
+    return(len);
+}
+
+/**
  * xmlParseTryOrFinish:
  * @ctxt:  an XML parser context
  * @terminate:  last chunk indicator
@@ -11362,9 +11495,15 @@ xmlParseTryOrFinish(xmlParserCtxtPtr ctxt, int terminate) {
 		}
 		break;
             case XML_PARSER_CDATA_SECTION: {
-	        /*
-		 * The Push mode need to have the SAX callback for
-		 * cdataBlock merge back contiguous callbacks.
+		/*
+		 * A CDATA section is accumulated into ctxt->cdataBuffer
+		 * and handed to the SAX consumer in a single callback when
+		 * the closing "]]>" is reached, exactly like the pull
+		 * parser (xmlParseCDSect). xmlParseLookupString() leaves the
+		 * last two unproven bytes in the input window, so a
+		 * terminator split across a chunk boundary is still found
+		 * once the next chunk arrives; a dangling multi-byte UTF-8
+		 * sequence is held back the same way.
 		 */
 		const xmlChar *term;
 
@@ -11376,37 +11515,78 @@ xmlParseTryOrFinish(xmlParserCtxtPtr ctxt, int terminate) {
                     term = BAD_CAST strstr((const char *) ctxt->input->cur,
                                            "]]>");
                 } else {
+		    /* Always scan the whole available window from the
+		     * current position. checkIndex is only meaningful
+		     * across consecutive calls without consuming input,
+		     * which never happens here. */
+		    ctxt->checkIndex = 0;
 		    term = xmlParseLookupString(ctxt, 0, "]]>", 3);
                 }
 
 		if (term == NULL) {
-		    int tmp, size;
+		    int size, tmp;
 
-                    if (terminate) {
-                        /* Unfinished CDATA section */
-                        size = ctxt->input->end - ctxt->input->cur;
-                    } else {
-                        if (avail < XML_PARSER_BIG_BUFFER_SIZE + 2)
-                            goto done;
-                        ctxt->checkIndex = 0;
-                        /* XXX: Why don't we pass the full buffer? */
-                        size = XML_PARSER_BIG_BUFFER_SIZE;
-                    }
-                    tmp = xmlCheckCdataPush(ctxt->input->cur, size, 0);
-                    if (tmp <= 0) {
-                        tmp = -tmp;
-                        ctxt->input->cur += tmp;
-                        goto encoding_error;
-                    }
-                    if ((ctxt->sax != NULL) && (!ctxt->disableSAX)) {
-                        if (ctxt->sax->cdataBlock != NULL)
-                            ctxt->sax->cdataBlock(ctxt->userData,
-                                                  ctxt->input->cur, tmp);
-                        else if (ctxt->sax->characters != NULL)
-                            ctxt->sax->characters(ctxt->userData,
-                                                  ctxt->input->cur, tmp);
-                    }
-                    SKIPL(tmp);
+		    if (terminate) {
+			/* Unfinished CDATA section at end of input. */
+			size = ctxt->input->end - ctxt->input->cur;
+			/* complete == 1: a dangling multi-byte sequence
+			 * is an encoding error, as for the pull parser. */
+			tmp = xmlCheckCdataPush(ctxt->input->cur, size, 1);
+			if (tmp <= 0) {
+			    tmp = -tmp;
+			    ctxt->input->cur += tmp;
+			    goto encoding_error;
+			}
+			if (xmlCdataBufferAppend(ctxt, ctxt->input->cur,
+			                         tmp) < 0)
+			    goto cdata_error;
+			SKIPL(tmp);
+			ctxt->checkIndex = 0;
+			/* No terminator: report the same error as the
+			 * pull parser and do not deliver the section. */
+			xmlFatalErrMsgStr(ctxt, XML_ERR_CDATA_NOT_FINISHED,
+			                  "CData section not finished\n%.50s\n",
+			                  ctxt->cdataBuffer != NULL ?
+			                      ctxt->cdataBuffer : BAD_CAST "");
+			goto cdata_error;
+		    }
+
+		    /*
+		     * xmlParseLookupString() set checkIndex to the number
+		     * of leading bytes that cannot contain the start of a
+		     * "]]>" terminator (the final strLen-1 bytes are left
+		     * unproven). Those leading bytes are safe to consume;
+		     * anything after them stays in the input window and is
+		     * re-examined once the next chunk arrives, so a
+		     * terminator split across a chunk boundary is found.
+		     */
+		    size = (int) ctxt->checkIndex;
+		    if ((size_t) size > avail)
+		        size = avail;
+		    /*
+		     * Back up over the lead byte of any trailing multi-byte
+		     * UTF-8 sequence whose continuation bytes have not all
+		     * arrived yet; it stays in the input buffer and is
+		     * completed by the next chunk.
+		     */
+		    size = xmlCdataSafeBoundary(ctxt->input->cur, size);
+		    if (size <= 0)
+		        goto done;
+		    tmp = xmlCheckCdataPush(ctxt->input->cur, size, 0);
+		    if (tmp <= 0) {
+			tmp = -tmp;
+			ctxt->input->cur += tmp;
+			goto encoding_error;
+		    }
+		    if (xmlCdataBufferAppend(ctxt, ctxt->input->cur,
+		                             tmp) < 0)
+			goto cdata_error;
+		    SKIPL(tmp);
+		    /*
+		     * Force the next lookup to rescan the retained tail from
+		     * the new current position.
+		     */
+		    ctxt->checkIndex = 0;
 		} else {
                     int base = term - CUR_PTR;
 		    int tmp;
@@ -11417,29 +11597,14 @@ xmlParseTryOrFinish(xmlParserCtxtPtr ctxt, int terminate) {
 			ctxt->input->cur += tmp;
 			goto encoding_error;
 		    }
-		    if ((ctxt->sax != NULL) && (base == 0) &&
-		        (ctxt->sax->cdataBlock != NULL) &&
-		        (!ctxt->disableSAX)) {
-			/*
-			 * Special case to provide identical behaviour
-			 * between pull and push parsers on enpty CDATA
-			 * sections
-			 */
-			 if ((ctxt->input->cur - ctxt->input->base >= 9) &&
-			     (!strncmp((const char *)&ctxt->input->cur[-9],
-			               "<![CDATA[", 9)))
-			     ctxt->sax->cdataBlock(ctxt->userData,
-			                           BAD_CAST "", 0);
-		    } else if ((ctxt->sax != NULL) && (base > 0) &&
-			(!ctxt->disableSAX)) {
-			if (ctxt->sax->cdataBlock != NULL)
-			    ctxt->sax->cdataBlock(ctxt->userData,
-						  ctxt->input->cur, base);
-			else if (ctxt->sax->characters != NULL)
-			    ctxt->sax->characters(ctxt->userData,
-						  ctxt->input->cur, base);
-		    }
+		    if (xmlCdataBufferAppend(ctxt, ctxt->input->cur,
+		                             base) < 0)
+			goto cdata_error;
 		    SKIPL(base + 3);
+		    ctxt->checkIndex = 0;
+		    /* Deliver the whole section once, as the pull parser
+		     * does (including an empty CDATA section). */
+		    xmlCdataBufferDeliver(ctxt);
 		    ctxt->instate = XML_PARSER_CONTENT;
 		}
 		break;
@@ -11546,6 +11711,11 @@ xmlParseTryOrFinish(xmlParserCtxtPtr ctxt, int terminate) {
     }
 done:
     return(ret);
+cdata_error:
+    /* A fatal error (length limit, OOM, unfinished section) was already
+     * reported; drop the accumulated section and stop the parser. */
+    xmlCdataBufferFree(ctxt);
+    return(0);
 encoding_error:
     /* Only report the first error */
     if ((ctxt->input->flags & XML_INPUT_ENCODING_ERROR) == 0) {
@@ -13378,6 +13548,9 @@ xmlCtxtReset(xmlParserCtxtPtr ctxt)
     }
     ctxt->inputNr = 0;
     ctxt->input = NULL;
+
+    /* Drop any CDATA section left over from a previous push parse. */
+    xmlCdataBufferFree(ctxt);
 
     ctxt->spaceNr = 0;
     if (ctxt->spaceTab != NULL) {

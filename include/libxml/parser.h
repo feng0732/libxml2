@@ -440,6 +440,17 @@ struct _xmlParserCtxt {
     /* maximum amplification factor */
     unsigned maxAmpl XML_DEPRECATED_MEMBER;
 
+    /*
+     * Accumulator for a CDATA section parsed with the push parser, so
+     * that a section split across input chunks is delivered through a
+     * single cdataBlock/characters callback, exactly like the pull
+     * parser does. cdataBuffer holds the bytes already seen, its used
+     * length is cdataLength and its allocated size cdataBufferSize.
+     */
+    xmlChar *cdataBuffer XML_DEPRECATED_MEMBER;
+    int cdataLength XML_DEPRECATED_MEMBER;
+    int cdataBufferSize XML_DEPRECATED_MEMBER;
+
     /* namespace database */
     xmlParserNsData *nsdb XML_DEPRECATED_MEMBER;
     /* allocated size */

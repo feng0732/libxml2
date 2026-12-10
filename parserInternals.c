@@ -2877,6 +2877,8 @@ xmlFreeParserCtxt(xmlParserCtxtPtr ctxt)
     while ((input = inputPop(ctxt)) != NULL) { /* Non consuming */
         xmlFreeInputStream(input);
     }
+    xmlFree(ctxt->cdataBuffer);
+    ctxt->cdataBuffer = NULL;
     if (ctxt->spaceTab != NULL) xmlFree(ctxt->spaceTab);
     if (ctxt->nameTab != NULL) xmlFree((xmlChar * *)ctxt->nameTab);
     if (ctxt->nodeTab != NULL) xmlFree(ctxt->nodeTab);
